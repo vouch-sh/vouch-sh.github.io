@@ -1,10 +1,18 @@
 ---
 title: "Changelog"
-description: "Major features in recent Vouch releases: credentials for account access manager entitled roles, organization checks on account linking, a working Cargo credential provider, PROXY protocol support, connection limits, RFC 9421 ECDSA signature encoding, mTLS certificate chain validation, SCIM PUT support, device-flow client authentication, enforcement of registered grant and response types, a DNS-over-HTTPS resolver fix, mandatory attestation for hardware key registration, SLSA Build Level 3 provenance, a Cedar-based policy engine, and an audit events API with OCSF export."
+description: "Major features in recent Vouch releases: trusted identity propagation claims for AWS, AI agent session attribution, credentials for account access manager entitled roles, organization checks on account linking, a working Cargo credential provider, PROXY protocol support, connection limits, RFC 9421 ECDSA signature encoding, mTLS certificate chain validation, SCIM PUT support, device-flow client authentication, enforcement of registered grant and response types, a DNS-over-HTTPS resolver fix, mandatory attestation for hardware key registration, SLSA Build Level 3 provenance, a Cedar-based policy engine, and an audit events API with OCSF export."
 layout: "single"
 ---
 
 Highlights from recent Vouch releases. For the complete list of changes in every release, including bug fixes, dependency updates, and internal refactoring, see the [GitHub releases page](https://github.com/vouch-sh/vouch/releases).
+
+## [v2026.12.2](https://github.com/vouch-sh/vouch/releases/tag/v2026.12.2) - December 4, 2026
+
+The v2026.12.1 release did not publish because of a GitHub service problem. v2026.12.2 is the first published release that contains these changes.
+
+- **AWS tokens carry claims for trusted identity propagation**: the token that Vouch sends to AWS STS now carries a nested `vouch` claim and an integer `auth_time` claim. The `vouch` claim holds `subject_type` (`workload` for a detected AI agent, otherwise `user`) and, for an agent, its name, session ID, and detection evidence. An administrator can map these claims, along with `sub`, `hardware_aaguid`, and `hd`, on the Vouch OIDC provider. IAM policies then read them through `aws:OriginIdentity/*` and `aws:TransactionContext/IdentityProvider/*` condition keys, and CloudTrail records them. See [Trusted identity propagation](/docs/aws/#trusted-identity-propagation). Vouch refuses to issue a token for an agent name that STS cannot accept as a mapped value.
+- **The CLI attributes AWS credentials to an agent session**: when the CLI detects an AI agent, it now sends the agent's own session ID (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, or `AMP_THREAD_ID`) and how it detected the agent. Vouch adds them as the `vouch:AgentSession` and `vouch:AgentEvidence` session tags and records them in the audit log, so a CloudTrail event can be traced to one agent session. The CLI also checks its parent processes for an agent binary, so an agent that clears its environment variables still receives read-only credentials.
+- **Agent role chains work with trusted identity propagation**: when the Vouch OIDC provider had trusted identity propagation configured, STS refused an AI agent's chained role assumption with "not authorized to perform: sts:SetContext". The agent's session policy on the management-role hop now allows `sts:SetContext`. The agent's access in the target account is still limited to `ReadOnlyAccess`.
 
 ## [v2026.11.2](https://github.com/vouch-sh/vouch/releases/tag/v2026.11.2) - November 6, 2026
 
