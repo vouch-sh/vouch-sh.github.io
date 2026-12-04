@@ -500,6 +500,103 @@ You can reference these tags in IAM policy conditions using `aws:PrincipalTag`:
 
 Because Vouch marks all tags as [transitive](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_session-tags.html#id_session-tags_role-chaining), they automatically propagate through role chains. If a developer assumes a hub role via Vouch and then chains into a spoke role in another account, the spoke role's trust policy can still evaluate `aws:PrincipalTag/vouch:Email` and `aws:PrincipalTag/vouch:Domain` conditions.
 
+### Trusted identity propagation
+
+{{< role admin >}}
+
+[Trusted identity propagation (TIP) for IAM federation](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_tip_federation.html) lets the Vouch OIDC provider attach claims from the Vouch token to the role session. AWS attaches this context when it issues the session, callers cannot change it for the life of the session, and it does not need `sts:TagSession` on each hop. It carries into roles that the session assumes in the same account or AWS organization. IAM policies read it through `aws:OriginIdentity/*` and `aws:TransactionContext/IdentityProvider/*` condition keys, and CloudTrail records it under `userIdentity.onBehalfOf` and `userIdentity.transactionContext`.
+
+TIP is optional and adds to the session tags and `SourceIdentity`; it replaces neither. Context does not cross into roles outside your organization, but `SourceIdentity` and transitive tags still do.
+
+The Vouch token carries these claims you can map:
+
+| Claim | Value | Example |
+|-------|-------|---------|
+| `sub` | The user's verified email | `alice@example.com` |
+| `vouch/subject_type` | `workload` when an AI coding agent is detected, otherwise `user` | `workload` |
+| `vouch/agent` | The detected agent name (only present when an agent is detected) | `claude-code` |
+| `vouch/agent_session` | The agent's own session ID (only present when the agent exports one) | `9dd291bf-5d22-4112-9442-6bdb70abd10e` |
+| `vouch/agent_evidence` | How the agent was detected: `env`, `process`, or `env+process` (only present when an agent is detected) | `env` |
+| `auth_time` | When the user touched their security key, in seconds since the epoch (only present when known) | `1764000000` |
+| `hardware_aaguid` | The security key model identifier (only present when known) | `ee882879-721c-4913-9775-3dfcce97072a` |
+| `hd` | The user's organization domain (only present when known) | `example.com` |
+
+Save this mapping as `context-provider.json`:
+
+```json
+{
+  "SubjectSourceKey": "sub",
+  "SubjectTypeSourceKey": "vouch/subject_type",
+  "KeyDefinitionList": [
+    { "SourceKey": "vouch/agent", "TargetKey": "vouchAgent" },
+    { "SourceKey": "vouch/agent_session", "TargetKey": "vouchAgentSession" },
+    { "SourceKey": "vouch/agent_evidence", "TargetKey": "vouchAgentEvidence" },
+    { "SourceKey": "auth_time", "TargetKey": "authIssueTime" },
+    { "SourceKey": "hardware_aaguid", "TargetKey": "hardwareAaguid" },
+    { "SourceKey": "hd", "TargetKey": "domain" }
+  ]
+}
+```
+
+Then add it to the Vouch OIDC provider:
+
+```bash
+aws iam update-open-id-connect-provider \
+  --open-id-connect-provider-arn "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/{{< instance-url >}}" \
+  --context-provider file://context-provider.json
+```
+
+Pass the same file as `--context-provider` to `aws iam create-open-id-connect-provider` when registering a new provider. Each request replaces the whole saved mapping. To check what was saved, run `aws iam get-open-id-connect-provider --open-id-connect-provider-arn <PROVIDER_ARN> --query ContextProvider`.
+
+Role trust policies need no change: STS allows `sts:SetContext` on them for you. If an STS VPC endpoint policy lists allowed actions, add `sts:SetContext` next to `sts:AssumeRoleWithWebIdentity`, or federation through that endpoint fails.
+
+> **Warning:** Map only the claims listed above. Once a provider has a mapping, STS rejects with `InvalidIdentityToken` any token that is missing the Subject or Subject type source, or that carries a mapped value it cannot accept. Vouch always sends `sub` and `vouch/subject_type`. It omits the other claims when they have no value, and STS skips a missing optional claim.
+
+Because `auth_time` maps to a target key ending in `IssueTime`, AWS also derives an `aws:TransactionContext/IdentityProvider/authAge` key from it. See the [AWS TIP context keys reference](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_tip_federation_context_keys.html) before writing conditions on it. The IAM console calls this "Runtime claims mapping". When you pick **Custom** there, enter the same source and target keys.
+
+AWS recommends against personal data in the Subject. Vouch's `sub` is the user's email, the same value it already sends as `SourceIdentity`. Choose a mapping that fits your data-handling requirements.
+
+#### Example: deny AI agents write access to a bucket
+
+The Subject type comes from the AI agent detection described [below](#ai-agent-safety). An agent declares itself, so `workload` can only narrow access. Deny on `workload`; never grant on `user`.
+
+```json
+{
+  "Sid": "DenyAgentWrites",
+  "Effect": "Deny",
+  "Principal": "*",
+  "Action": ["s3:PutObject", "s3:DeleteObject"],
+  "Resource": "arn:aws:s3:::example-bucket/*",
+  "Condition": {
+    "StringEquals": {
+      "aws:OriginIdentity/SubjectType": "workload"
+    }
+  }
+}
+```
+
+#### Example: require a specific security key model
+
+This allow statement grants access only to sessions that Vouch issued from one security key model. Use operators without `IfExists` in an Allow statement, so that a session without the key gets no access. The issuer is your Vouch host without `https://` (or your claimed issuer subdomain).
+
+```json
+{
+  "Sid": "AllowOneKeyModel",
+  "Effect": "Allow",
+  "Principal": { "AWS": "arn:aws:iam::<ACCOUNT_ID>:role/VouchRole" },
+  "Action": "s3:GetObject",
+  "Resource": "arn:aws:s3:::example-bucket/restricted/*",
+  "Condition": {
+    "StringEquals": {
+      "aws:OriginIdentity/Issuer": "{{< instance-url >}}",
+      "aws:TransactionContext/IdentityProvider/hardwareAaguid": "ee882879-721c-4913-9775-3dfcce97072a"
+    }
+  }
+}
+```
+
+> **Note:** Services that cache AWS KMS data keys per role, such as Amazon SQS, do not reevaluate TIP conditions on the KMS key policy for each session. Put TIP conditions on the resource policy (for example, the bucket policy) instead. See the [AWS announcement](https://aws.amazon.com/blogs/security/know-the-identity-behind-the-role-authorize-and-audit-with-trusted-identity-propagation/) for details.
+
 ---
 
 ## AI agent safety
@@ -582,6 +679,7 @@ Vouch can also [federate into IAM Identity Center](/docs/aws-multi-account/#aws-
 
 - Ensure the OIDC provider in AWS points to the correct Vouch server URL: `https://{{< instance-url >}}`, or your claimed issuer subdomain URL.
 - Verify that the Vouch server's JWKS endpoint (`https://{{< instance-url >}}/oauth/jwks`) is reachable from the internet (AWS must be able to fetch it).
+- If you configured [trusted identity propagation](#trusted-identity-propagation), check that the provider maps only the claims listed there (`aws iam get-open-id-connect-provider --open-id-connect-provider-arn <PROVIDER_ARN> --query ContextProvider`). To roll back, run `aws iam update-open-id-connect-provider --open-id-connect-provider-arn <PROVIDER_ARN> --remove-context-provider`.
 
 ### Credentials not appearing in the expected profile
 
