@@ -548,7 +548,7 @@ aws iam update-open-id-connect-provider \
 
 Pass the same file as `--context-provider` to `aws iam create-open-id-connect-provider` when registering a new provider. Each request replaces the whole saved mapping. To check what was saved, run `aws iam get-open-id-connect-provider --open-id-connect-provider-arn <PROVIDER_ARN> --query ContextProvider`.
 
-Role trust policies need no change: STS allows `sts:SetContext` on them for you. If an STS VPC endpoint policy lists allowed actions, add `sts:SetContext` next to `sts:AssumeRoleWithWebIdentity`, or federation through that endpoint fails.
+Role trust policies and identity policies need no change: STS allows `sts:SetContext` on them for you. Policies that list allowed STS actions do not get that allowance. Add `sts:SetContext` to an STS VPC endpoint policy next to `sts:AssumeRoleWithWebIdentity`. With [role chaining](/docs/aws-multi-account/), also add it next to `sts:AssumeRole` in any permissions boundary or allow-list SCP that applies to the hub role. Otherwise STS refuses the request.
 
 > **Warning:** Map only the claims listed above. Once a provider has a mapping, STS rejects with `InvalidIdentityToken` any token that is missing the Subject or Subject type source, or that carries a mapped value it cannot accept. Vouch always sends `sub` and `vouch/subject_type`. It omits the other claims when they have no value, and STS skips a missing optional claim.
 
@@ -632,7 +632,7 @@ If your agent is not listed, it will be detected if it sets the `AGENT` or `AI_A
 
 ### Role chaining with agents
 
-When using [role chaining](/docs/aws-multi-account/#architecture) with an AI agent, Vouch applies an additional inline session policy to the management-account hop that restricts it to STS actions only (`sts:AssumeRole`, `sts:TagSession`, `sts:SetSourceIdentity`). The final role hop receives the `ReadOnlyAccess` session policy.
+When using [role chaining](/docs/aws-multi-account/#architecture) with an AI agent, Vouch applies an additional inline session policy to the management-account hop that restricts it to STS actions only (`sts:AssumeRole`, `sts:TagSession`, `sts:SetSourceIdentity`, `sts:SetContext`). The final role hop receives the `ReadOnlyAccess` session policy.
 
 ---
 
